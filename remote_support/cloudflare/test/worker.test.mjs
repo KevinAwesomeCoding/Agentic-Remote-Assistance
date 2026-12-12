@@ -269,7 +269,7 @@ test("remote assistance requires its own OAuth scope, an assistance pairing, and
   const diagnosticsOnlyToken = accessToken(ownerSubject, "remote-assistance:diagnostics");
   const pairing = await post("/v1/device/pairing", { game_id: "assist", game_name: "Assist Game", session_mode: "assistance", platform: "macOS" });
   const pending = new DeviceClient(pairing.pairing_code);
-  await assert.rejects(() => tool("pair_device", { pairing_code: pairing.pairing_code }, accessToken(ownerSubject, "remote-assistance:diagnostics")), /remote-assist permission is required to pair/);
+  await assert.rejects(() => tool("pair_device", { pairing_code: pairing.pairing_code }, accessToken(ownerSubject, "remote-assistance:diagnostics")), /remote-assistance:control permission is required to pair/);
   await tool("pair_device", { pairing_code: pairing.pairing_code }, assistanceToken);
   const pairEvent = (await pending.poll()).event;
   assert.equal(pairEvent.session_mode, "assistance");
@@ -284,7 +284,7 @@ test("remote assistance requires its own OAuth scope, an assistance pairing, and
   assert.equal(listed.length, 1);
   assert.deepEqual(listed[0].grants, { screen: true, commands: true, repair: true, control: true });
   assert.equal(listed[0].control_paused, false);
-  await assert.rejects(() => tool("list_remote_windows", { device_id: pairing.device_id }, diagnosticsOnlyToken), /remote-assist permission is required/);
+  await assert.rejects(() => tool("list_remote_windows", { device_id: pairing.device_id }, diagnosticsOnlyToken), /remote-assistance:control permission is required/);
 
   const appList = await tool("remote_accessibility", { device_id: pairing.device_id, action: "list_apps" }, assistanceToken);
   const appListEvent = (await device.poll()).event;
@@ -312,7 +312,7 @@ test("remote assistance requires its own OAuth scope, an assistance pairing, and
   assert.deepEqual(await tool("get_remote_assistance_result", { request_id: task.request_id }, assistanceToken), { status: "ready", result: { os: "Windows test" } });
   assert.equal((await tool("get_remote_assistance_result", { request_id: task.request_id }, assistanceToken)).status, "read");
   await assert.rejects(() => tool("run_remote_diagnostic", { device_id: pairing.device_id, operation: "powershell" }, assistanceToken), /not enabled/);
-  await assert.rejects(() => tool("run_remote_command", { device_id: pairing.device_id, command: "Write-Output blocked" }, diagnosticsOnlyToken), /remote-assist permission is required/);
+  await assert.rejects(() => tool("run_remote_command", { device_id: pairing.device_id, command: "Write-Output blocked" }, diagnosticsOnlyToken), /remote-assistance:control permission is required/);
 
   const commandText = "Get-Process | Select-Object -First 3 Name, Id";
   const command = await tool("run_remote_command", { device_id: pairing.device_id, command: commandText }, assistanceToken);
