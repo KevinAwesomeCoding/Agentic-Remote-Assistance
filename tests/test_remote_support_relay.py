@@ -112,7 +112,7 @@ class RemoteSupportRelayTests(unittest.TestCase):
         with patch("remote_support.client.urllib.request.urlopen", return_value=Response()) as urlopen:
             self.device.post("/test", {})
         request = urlopen.call_args.args[0]
-        self.assertEqual(request.get_header("User-agent"), "GameInstaller-RemoteDiagnostics/1.0")
+        self.assertEqual(request.get_header("User-agent"), "AgenticRemoteAssistance/1.0")
 
     def test_mcp_exposes_only_authenticated_support_tools(self):
         response = self.supporter.mcp_list_tools()
