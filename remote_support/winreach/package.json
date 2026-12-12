@@ -1,0 +1,13 @@
+{
+  "name": "agentic-remote-assistance-winreach-runtime",
+  "private": true,
+  "description": "Pinned local WinReach MCP runtime for owner-approved remote commands.",
+  "dependencies": {
+    "winreach-mcp": "0.2.1"
+  },
+  "overrides": {
+    "winreach-mcp": {
+      "zod": "4.6.6"
+    }
+  }
+}
