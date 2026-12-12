@@ -1,20 +1,13 @@
 # Integration boundary
 
-This repository owns the assistance protocol and host adapters. Game Installer keeps its existing copy so its current release remains intact. The code in this repository was copied as a focused starting point; changes here do not automatically update Game Installer.
+This repository has its own Windows host application, macOS app target, and assistance relay. The original Game Installer keeps its existing integration and source copy so its releases remain independent. Changes in this repository do not automatically update the installer.
 
-## Current boundary
+## Build and deployment
 
-- The Worker and Durable Object are independent deployable service code. Configure a new Worker and identity-provider resource before deployment; this repo does not include credentials or account state.
-- The Windows adapter and Python relay client are extracted from the installer package. The settings/session UI and some packaging references still live in the installer application.
-- The macOS Swift sources are extracted from the current SwiftUI app and need a host app target, privacy descriptions, and permission onboarding before they form a standalone macOS client.
-- The WinReach child process is a local implementation detail and must remain behind owner consent and pause/disconnect controls. Its HTTP, tunnel, file transfer, screenshot, input, and audit features remain disabled.
+- `clients/windows/` builds a per-user Windows installer on Windows x64.
+- `clients/macos/` builds an ad-hoc signed app bundle and DMG on macOS 14 or newer.
+- `.github/workflows/ci.yml` validates the protocol tests and both platform packages on GitHub-hosted runners.
+- `.github/workflows/release.yml` builds both installers and attaches them to a prerelease when a `v*` tag is pushed.
+- The Cloudflare Worker and identity provider must be configured separately. No account state, OAuth secrets, or deployed relay URL is bundled into the apps.
 
-## Next extraction steps
-
-1. Define a small cross-platform host-client interface and configuration format.
-2. Move Windows pairing/session UI out of the installer's main window code into a dedicated client package.
-3. Add a standalone macOS Swift package/app target for the extracted sources.
-4. Replace application-specific labels and packaging paths with product-level configuration.
-5. Add release and deployment instructions after a two-device integration run.
-
-Until those steps are complete, treat this as a focused source repository for the agentic assistance system, not as a ready-to-install remote-support product.
+The first public preview is not notarized or code-signed with a Developer ID for macOS and is unsigned on Windows. The protocol tests do not replace a two-computer session test. Configure the relay and test pairing, permissions, pause, command, input, and disconnect behavior before relying on a release.

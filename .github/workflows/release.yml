@@ -1,0 +1,77 @@
+name: Build and publish release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: Build macOS DMG
+    runs-on: macos-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Build app bundle and DMG
+        run: RELEASE_VERSION="${GITHUB_REF_NAME#v}" bash clients/macos/build_app.sh
+      - name: Upload macOS installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-installer
+          path: dist/AgenticRemoteAssistance-macos-*.dmg
+          if-no-files-found: error
+          retention-days: 5
+
+  build-windows:
+    name: Build Windows installer
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Build Windows installer
+        env:
+          APP_VERSION: ${{ github.ref_name }}
+        run: |
+          $env:APP_VERSION = $env:APP_VERSION -replace '^v', ''
+          ./clients/windows/build.ps1
+      - name: Upload Windows installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: dist/AgenticRemoteAssistance-windows-x64-setup.exe
+          if-no-files-found: error
+          retention-days: 5
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-macos, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download installers
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+      - name: Create prerelease and attach installers
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Agentic Remote Assistance ${{ github.ref_name }}
+          prerelease: true
+          generate_release_notes: true
+          body: |
+            Preview release. Configure the Agentic Remote Assistance Worker and OAuth scopes before starting a session.
+
+            The macOS build is ad-hoc signed and not notarized. Windows is currently unsigned, so operating systems may show their standard first-run security prompts.
+          files: |
+            release-assets/**/*.dmg
+            release-assets/**/*.exe

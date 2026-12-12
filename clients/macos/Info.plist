@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <key>CFBundleExecutable</key><string>AgenticRemoteAssistance</string>
+  <key>CFBundleIdentifier</key><string>com.agenticremoteassistance.host</string>
+  <key>CFBundleName</key><string>Agentic Remote Assistance</string>
+  <key>CFBundleDisplayName</key><string>Agentic Remote Assistance</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSScreenCaptureUsageDescription</key><string>Remote Assistance captures the screen only after you grant screen sharing to a paired supporter.</string>
+  <key>NSAppleEventsUsageDescription</key><string>Remote Assistance uses macOS accessibility permission only for the controls you approve.</string>
+  <key>NSPrincipalClass</key><string>NSApplication</string>
+</dict></plist>

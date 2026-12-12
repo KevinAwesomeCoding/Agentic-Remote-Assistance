@@ -6,10 +6,10 @@ A focused home for the agentic remote-assistance system: its authenticated relay
 
 - `remote_support/cloudflare/` — Cloudflare Worker and Durable Object relay that exposes authenticated MCP tools.
 - `remote_support/` — Python relay client, local development relay, Windows assistance adapter, and pinned WinReach bridge.
-- `clients/macos/` — macOS relay client, consent/session controller, and app-scoped Accessibility adapter extracted from the Game Installer macOS client.
+- `clients/macos/` — standalone SwiftUI host app, relay client, consent/session controller, and app-scoped Accessibility adapter.
 - `tests/test_remote_support_relay.py` — local relay protocol tests.
 
-The current Windows session UI and some application packaging hooks still live in the Game Installer codebase. This repository isolates the assistance-specific service and adapter source; it is not yet a standalone signed desktop installer. See [INTEGRATION.md](INTEGRATION.md) for the boundary and follow-up work.
+This repository also builds standalone Windows and macOS host apps. See [Windows build notes](clients/windows/README.md), [macOS build notes](clients/macos/README.md), and [INTEGRATION.md](INTEGRATION.md) for release and deployment limits.
 
 ## Safety model
 
@@ -17,9 +17,13 @@ Remote actions require an owner-started session and explicit capability grants. 
 
 Diagnostics-only and assistance scopes are separate: `remote-assistance:diagnostics` and `remote-assistance:control`. Keep OAuth secrets and local Cloudflare state out of git.
 
+## Releases
+
+Push a `v*` tag to build a Windows per-user installer and a macOS DMG, then attach both to a GitHub prerelease. The first release is marked as a preview; code signing and notarization are not configured yet.
+
 ## Development
 
-Requirements: Python 3.9+ for the Python components, Node.js 24+ for the pinned WinReach runtime, and Wrangler for Cloudflare development/deployment. macOS-specific sources require macOS and integration in a SwiftUI host application.
+Requirements: Python 3.9+ for the Python components, Node.js 24+ for the pinned WinReach runtime, and Wrangler for Cloudflare development/deployment. The macOS app builds on macOS 14 or newer; the Windows installer builds on Windows x64 with Python 3.11, Node.js 24, and Inno Setup 6.
 
 ```sh
 python -m unittest tests.test_remote_support_relay

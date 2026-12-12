@@ -22,7 +22,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.13'
+          python-version: '3.11'
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
@@ -33,9 +33,11 @@ jobs:
         run: python -m unittest -v tests.test_remote_support_relay
       - name: Test Cloudflare Worker protocol
         run: node --test remote_support/cloudflare/test/worker.test.mjs
-      - name: Compile macOS assistance sources
+      - name: Build macOS app bundle and DMG
         if: runner.os == 'macOS'
-        run: swiftc -typecheck clients/macos/Sources/RemoteAssistance/MacRemoteSupport.swift clients/macos/Sources/RemoteAssistance/MacRemoteAccessibility.swift
-      - name: Import Windows assistance adapter
+        run: RELEASE_VERSION=0.1.0-ci bash clients/macos/build_app.sh
+      - name: Build Windows installer
         if: runner.os == 'Windows'
-        run: python -c "import remote_support.windows_assistance"
+        env:
+          APP_VERSION: 0.1.0-ci
+        run: ./clients/windows/build.ps1

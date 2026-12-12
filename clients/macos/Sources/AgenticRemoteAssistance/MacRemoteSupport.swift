@@ -171,7 +171,7 @@ struct MacRelayClient {
         request.timeoutInterval = 20
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
-        request.setValue("GameInstaller-MacRemoteSupport/1.0", forHTTPHeaderField: "User-Agent")
+        request.setValue("AgenticRemoteAssistance/1.0", forHTTPHeaderField: "User-Agent")
         request.httpBody = try JSONSerialization.data(withJSONObject: payload)
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw MacRemoteSupportError.badResponse }
@@ -221,7 +221,7 @@ enum MacRemoteSupportError: LocalizedError {
 
 @MainActor
 final class MacRemoteSupportController: ObservableObject {
-    @Published var relayURL = UserDefaults.standard.string(forKey: "macRemoteSupportRelayURL") ?? ""
+    @Published var relayURL = UserDefaults.standard.string(forKey: "agenticRemoteAssistanceRelayURL") ?? ""
     @Published private(set) var status = "No session started"
     @Published private(set) var pairingCode: String?
     @Published private(set) var supporterName: String?
@@ -255,7 +255,7 @@ final class MacRemoteSupportController: ObservableObject {
         guard pollTask == nil else { return }
         do {
             let client = try MacRelayClient(relayURL)
-            UserDefaults.standard.set(relayURL, forKey: "macRemoteSupportRelayURL")
+            UserDefaults.standard.set(relayURL, forKey: "agenticRemoteAssistanceRelayURL")
             self.relay = client
             self.target = target
             self.mode = mode
@@ -617,7 +617,7 @@ enum MacSupportReportBuilder {
 
     private static func recentHighballLogs() -> String {
         let directory = FileManager.default.homeDirectoryForCurrentUser
-            .appending(path: "Library/Application Support/Game-Downloader/MacPreview/LaunchLogs", directoryHint: .isDirectory)
+            .appending(path: "Library/Application Support/AgenticRemoteAssistance/LaunchLogs", directoryHint: .isDirectory)
         guard let urls = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.contentModificationDateKey]),
               let latest = urls.filter({ $0.pathExtension == "log" }).max(by: { modificationDate($0) < modificationDate($1) }),
               let data = try? Data(contentsOf: latest) else { return "" }
