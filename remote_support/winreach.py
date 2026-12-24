@@ -1,8 +1,8 @@
 """Private stdio bridge to the pinned WinReach MCP server.
 
 The public assistance Worker remains the only network-facing MCP endpoint.
-This client starts WinReach locally and only calls it after the device owner's
-per-command approval has succeeded. Screenshot and computer
+This client starts WinReach locally during an active owner-started assistance
+session. Screenshot and computer
 input stay on the existing adapters because WinReach captures the whole virtual
 desktop and cannot observe the device's immediate local pause state.
 """

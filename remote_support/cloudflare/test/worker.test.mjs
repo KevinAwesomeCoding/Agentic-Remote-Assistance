@@ -88,8 +88,8 @@ async function pairDevice(gameId = "puzzle", gameName = "Puzzle Game", platform 
   return { pairing, claimed, device, token };
 }
 
-async function pairAssistance(gameId = "auto", gameName = "Auto Game", grants = { screen: true, commands: true, repair: true, control: true }) {
-  const pairing = await post("/v1/device/pairing", { game_id: gameId, game_name: gameName, session_mode: "assistance" });
+async function pairAssistance(gameId = "auto", gameName = "Auto Game", grants = { screen: true, commands: true, repair: true, control: true }, platform = "Windows") {
+  const pairing = await post("/v1/device/pairing", { game_id: gameId, game_name: gameName, session_mode: "assistance", platform });
   const pending = new DeviceClient(pairing.pairing_code);
   await tool("pair_device", { pairing_code: pairing.pairing_code }, accessToken(ownerSubject, "remote-assistance:control"));
   const event = (await pending.poll()).event;
@@ -221,7 +221,7 @@ test("OAuth auth, resource challenge, and owner isolation reject unauthorized su
   await assert.rejects(() => post("/v1/device/poll", { pairing_code: "bad-pairing-code-123456" }), { status: 401 });
 });
 
-test("OAuth accepts URL audience with a trailing slash and advertises diagnostics only", async () => {
+test("OAuth accepts URL audience with a trailing slash and advertises supported scopes", async () => {
   const slashAudienceToken = await accessToken(ownerSubject, "remote-assistance:diagnostics", `${env.OAUTH_AUDIENCE}/`);
   const response = await post("/mcp", { jsonrpc: "2.0", id: 5, method: "tools/list" }, slashAudienceToken);
   assert.equal(response.result.tools.some((item) => item.name === "request_diagnostics"), true);
@@ -231,7 +231,7 @@ test("OAuth accepts URL audience with a trailing slash and advertises diagnostic
   const metadata = await fetch(`${origin}/.well-known/oauth-protected-resource`);
   assert.equal(metadata.status, 200);
   const data = await metadata.json();
-  assert.deepEqual(data.scopes_supported, ["remote-assistance:diagnostics"]);
+  assert.deepEqual(data.scopes_supported, ["remote-assistance:diagnostics", "remote-assistance:control"]);
 });
 
 test("pairing and diagnostics request rate limits return 429", async () => {
@@ -483,6 +483,22 @@ test("unapproved assistance capabilities remain unavailable", async () => {
   await post("/v1/device/end", { device_token: device.deviceToken });
 });
 
+test("macOS Accessibility validates identity and short-lived element references against the client schema", async () => {
+  const assistanceToken = accessToken(ownerSubject, "remote-assistance:control");
+  const { pairing, device } = await pairAssistance("ax-validation", "AX Validation", { control: true }, "macOS");
+  await assert.rejects(() => tool("remote_accessibility", { device_id: pairing.device_id, action: "other" }, assistanceToken), /action is not supported/);
+  await assert.rejects(() => tool("remote_accessibility", { device_id: pairing.device_id, action: "observe", bundle_id: "com..bad", process_id: 5 }, assistanceToken), /bundle ID is invalid/);
+  await assert.rejects(() => tool("remote_accessibility", { device_id: pairing.device_id, action: "observe", bundle_id: "com.example.app", process_id: 0 }, assistanceToken), /process ID is invalid/);
+  await assert.rejects(() => tool("remote_accessibility", { device_id: pairing.device_id, action: "press", bundle_id: "com.example.app", process_id: 5, snapshot_id: "x".repeat(65), element_id: "w0.1" }, assistanceToken), /element reference is invalid/);
+  await assert.rejects(() => tool("remote_accessibility", { device_id: pairing.device_id, action: "press", bundle_id: "com.example.app", process_id: 5, snapshot_id: "snapshot", element_id: "w0.bad" }, assistanceToken), /element reference is invalid/);
+  await assert.rejects(() => tool("remote_accessibility", { device_id: pairing.device_id, action: "set_value", bundle_id: "com.example.app", process_id: 5, snapshot_id: "snapshot", element_id: "w0.1", value: "x".repeat(1001) }, assistanceToken), /value is invalid/);
+  await device.end();
+
+  const { pairing: unknownPlatform, device: unknownDevice } = await pairAssistance("ax-unknown", "AX Unknown", { control: true }, "unknown");
+  await assert.rejects(() => tool("remote_accessibility", { device_id: unknownPlatform.device_id, action: "list_apps" }, assistanceToken), /only for macOS sessions/);
+  await unknownDevice.end();
+});
+
 test("device pause revokes an already-approved action before it can publish output", async () => {
   const assistanceToken = accessToken(ownerSubject, "remote-assistance:control");
   const { pairing, device } = await pairAssistance("pause-flight", "Pause In Flight");
@@ -526,4 +542,258 @@ test("MCP exposes the longer one-time pairing code format", async () => {
   const pairTool = response.result.tools.find((item) => item.name === "pair_device");
   assert.deepEqual(pairTool.inputSchema.properties.pairing_code, { type: "string" });
   assert.doesNotMatch(pairTool.description, /six/i);
+});
+
+test("waiting-room requests are authenticated, owner-approved, independently expiring, and batch actions respect per-device grants", async () => {
+  currentTime += 60 * 1000;
+  const assistanceToken = accessToken(ownerSubject, "remote-assistance:control");
+  const toolList = await post("/mcp", { jsonrpc: "2.0", id: 77, method: "tools/list" }, await assistanceToken);
+  const names = new Set(toolList.result.tools.map((item) => item.name));
+  assert.equal(names.has("list_join_requests"), true);
+  assert.equal(names.has("accept_join_requests"), true);
+  assert.equal(names.has("run_remote_assistance_batch"), true);
+  const startWaiting = (label, gameName, requestedCapabilities = {}) => post("/v1/device/pairing", {
+    game_id: gameName.toLowerCase().replaceAll(" ", "-"), game_name: gameName, device_label: label,
+    session_mode: "assistance", platform: "Windows", waiting_room: true, requested_capabilities: requestedCapabilities,
+  });
+  const first = await startWaiting("Friend Laptop", "Puzzle Game", { screen: true, control: true });
+  const second = await startWaiting("Friend Desktop", "Space Game");
+  const third = await startWaiting("Friend Mini PC", "Other Game");
+  assert.equal(first.status, "waiting");
+  assert.equal(first.pairing_code, undefined, "waiting-room flow does not expose a pairing code");
+  const list = (await tool("list_join_requests", {}, assistanceToken)).requests;
+  assert.deepEqual(list.map(({ device_label: label }) => label), ["Friend Laptop", "Friend Desktop", "Friend Mini PC"]);
+  await assert.rejects(() => tool("list_join_requests", {}, accessToken(ownerSubject, "remote-assistance:diagnostics")), /remote-assistance:control permission is required/);
+
+  const acceptedBatch = await tool("accept_join_requests", { requests: [
+    { device_id: first.device_id },
+    { device_id: second.device_id, requested_capabilities: { commands: true } },
+  ] }, assistanceToken);
+  assert.deepEqual(acceptedBatch.results.map((item) => item.status), ["awaiting_device_approval", "awaiting_device_approval"]);
+  assert.equal((await tool("list_join_requests", {}, assistanceToken)).requests.filter((item) => item.status === "awaiting_device_approval").length, 2);
+  const claimed = acceptedBatch.results[0];
+  const device = new DeviceClient(); device.deviceToken = first.device_token;
+  const event = (await device.poll()).event;
+  assert.equal(event.supporter_name, "supporter@example.test");
+  assert.equal(event.device_label, "Friend Laptop");
+  assert.deepEqual(event.requested_capabilities, { screen: true, commands: false, repair: false, control: true });
+  const grantedToken = first.device_token;
+  await device.decidePairing(event.request_id, true, grantedToken, { screen: true, commands: false, repair: false, control: false });
+  const other = new DeviceClient(); other.deviceToken = second.device_token;
+  const otherEvent = (await other.poll()).event;
+  assert.equal(otherEvent.requested_capabilities.commands, true);
+  await other.decidePairing(otherEvent.request_id, false, second.device_token);
+  await assert.rejects(() => other.poll(), /invalid or expired/);
+  await tool("deny_join_requests", { device_ids: [third.device_id] }, assistanceToken);
+  await assert.rejects(() => tool("accept_join_request", { device_id: second.device_id }, assistanceToken), /not found or has expired/);
+
+  const batch = await tool("run_remote_assistance_batch", {
+    device_ids: [first.device_id, second.device_id], task: { type: "windows" },
+  }, assistanceToken);
+  assert.equal(batch.mode, "serial");
+  assert.equal(batch.results[0].status, "awaiting_device_approval");
+  assert.equal(batch.results[1].status, "skipped");
+  assert.match(batch.results[1].reason, /not an active session/);
+  await tool("pause_remote_control", { device_id: first.device_id }, assistanceToken);
+  const pausedBatch = await tool("run_remote_assistance_batch", { device_ids: [first.device_id], task: { type: "windows" } }, assistanceToken);
+  assert.equal(pausedBatch.results[0].status, "skipped");
+  assert.match(pausedBatch.results[0].reason, /paused/);
+  await device.end();
+});
+
+test("waiting-room expiry and cross-session denial revoke device credentials", async () => {
+  currentTime += 60 * 1000;
+  const assistanceToken = accessToken(ownerSubject, "remote-assistance:control");
+  const waiting = await post("/v1/device/pairing", { game_id: "expire-room", game_name: "Expire Room", session_mode: "assistance", platform: "Windows", waiting_room: true });
+  currentTime += 5 * 60 * 1000 + 1;
+  const requests = (await tool("list_join_requests", {}, assistanceToken)).requests;
+  assert.equal(requests.some((item) => item.device_id === waiting.device_id), false);
+  const device = new DeviceClient(); device.deviceToken = waiting.device_token;
+  assert.equal((await device.poll()).status, "expired");
+  await assert.rejects(() => tool("accept_join_request", { device_id: waiting.device_id }, assistanceToken), /not found or has expired/);
+  const cancelled = await post("/v1/device/pairing", { game_id: "cancel-room", game_name: "Cancel Room", session_mode: "assistance", platform: "Windows", waiting_room: true });
+  assert.equal((await post("/v1/device/cancel", { device_token: cancelled.device_token })).status, "ended");
+  const cancelledDevice = new DeviceClient(); cancelledDevice.deviceToken = cancelled.device_token;
+  await assert.rejects(() => cancelledDevice.poll(), /invalid or expired/);
+});
+
+test("supporter can clear expired queue records without affecting an active computer", async () => {
+  currentTime += 60 * 1000;
+  const assistanceToken = accessToken(ownerSubject, "remote-assistance:control");
+  const diagnosticsToken = await accessToken(ownerSubject, "remote-assistance:diagnostics");
+  const waiting = await post("/v1/device/pairing", {
+    game_id: "clear-waiting", game_name: "Waiting", session_mode: "assistance", platform: "Windows", waiting_room: true,
+  });
+  const pending = await post("/v1/device/pairing", {
+    game_id: "clear-consent", game_name: "Consent Pending", session_mode: "assistance", platform: "Windows", waiting_room: true,
+  });
+  await tool("accept_join_request", { device_id: pending.device_id }, assistanceToken);
+  const active = await pairAssistance("keep-active", "Keep Active", { screen: true });
+  const names = new Set((await post("/mcp", { jsonrpc: "2.0", id: 88, method: "tools/list" }, diagnosticsToken)).result.tools.map((item) => item.name));
+  assert.equal(names.has("clear_expired_join_requests"), false);
+  currentTime += 5 * 60 * 1000 + 1;
+
+  const cleared = await tool("clear_expired_join_requests", {}, assistanceToken);
+  assert.ok(cleared.cleared >= 2);
+  assert.equal((await tool("list_join_requests", {}, assistanceToken)).requests.length, 0);
+  const activeDevices = (await tool("list_devices", {}, assistanceToken)).devices;
+  assert.equal(activeDevices.some((item) => item.device_id === active.pairing.device_id), true);
+  const waitingClient = new DeviceClient(); waitingClient.deviceToken = waiting.device_token;
+  const pendingClient = new DeviceClient(); pendingClient.deviceToken = pending.device_token;
+  await assert.rejects(() => waitingClient.poll(), /invalid or expired/);
+  await assert.rejects(() => pendingClient.poll(), /invalid or expired/);
+  await active.device.end();
+});
+
+test("concurrent accept clicks share one pairing approval request", async () => {
+  currentTime += 60 * 1000;
+  const assistanceToken = accessToken(ownerSubject, "remote-assistance:control");
+  const waiting = await post("/v1/device/pairing", {
+    game_id: "accept-race", game_name: "Accept Race", session_mode: "assistance", platform: "Windows", waiting_room: true,
+  });
+  const [first, second] = await Promise.all([
+    tool("accept_join_request", { device_id: waiting.device_id }, assistanceToken),
+    tool("accept_join_request", { device_id: waiting.device_id }, assistanceToken),
+  ]);
+  assert.equal(first.status, "awaiting_device_approval");
+  assert.equal(second.status, "awaiting_device_approval");
+  assert.equal(first.request_id, second.request_id);
+  const device = new DeviceClient();
+  device.deviceToken = waiting.device_token;
+  assert.equal((await device.poll()).event.request_id, first.request_id);
+  await device.end();
+});
+
+test("three waiting computers can be batch accepted and receive isolated task results", async () => {
+  currentTime += 60 * 1000;
+  const assistanceToken = accessToken(ownerSubject, "remote-assistance:control");
+  const computers = await Promise.all(["Friend One", "Friend Two", "Friend Three"].map((label) =>
+    post("/v1/device/pairing", {
+      game_id: label.toLowerCase().replaceAll(" ", "-"), game_name: `${label} Game`, device_label: label,
+      session_mode: "assistance", platform: "Windows", waiting_room: true,
+      requested_capabilities: { screen: true },
+    })
+  ));
+  const listed = (await tool("list_join_requests", {}, assistanceToken)).requests;
+  assert.deepEqual(listed.map((item) => item.device_label), ["Friend One", "Friend Two", "Friend Three"]);
+
+  const accepted = await tool("accept_join_requests", {
+    requests: computers.map((computer) => ({ device_id: computer.device_id })),
+  }, assistanceToken);
+  assert.deepEqual(accepted.results.map((item) => item.status), [
+    "awaiting_device_approval", "awaiting_device_approval", "awaiting_device_approval",
+  ]);
+
+  const devices = computers.map((computer) => {
+    const device = new DeviceClient();
+    device.deviceToken = computer.device_token;
+    return device;
+  });
+  for (let i = 0; i < devices.length; i += 1) {
+    const pairingRequest = (await devices[i].poll()).event;
+    assert.equal(pairingRequest.device_label, `Friend ${["One", "Two", "Three"][i]}`);
+    await devices[i].decidePairing(pairingRequest.request_id, true, computers[i].device_token,
+      { screen: true, commands: false, repair: false, control: false });
+  }
+
+  const batch = await tool("run_remote_assistance_batch", {
+    device_ids: computers.map((computer) => computer.device_id),
+    task: { type: "windows" },
+  }, assistanceToken);
+  assert.equal(batch.mode, "serial");
+  assert.deepEqual(batch.results.map((item) => item.device_label), ["Friend One", "Friend Two", "Friend Three"]);
+  assert.equal(new Set(batch.results.map((item) => item.request_id)).size, 3);
+  for (let i = 0; i < devices.length; i += 1) {
+    const action = (await devices[i].poll()).event;
+    await devices[i].assistanceDecision(action.request_id, true);
+    await devices[i].assistanceResult(action.request_id, { windows: [{ title: `Window ${i + 1}` }] });
+  }
+  for (let i = 0; i < batch.results.length; i += 1) {
+    const result = await tool("get_remote_assistance_result", {
+      request_id: batch.results[i].request_id,
+    }, assistanceToken);
+    assert.equal(result.result.windows[0].title, `Window ${i + 1}`);
+  }
+  for (const device of devices) await device.end();
+});
+
+test("one batch command rejection does not block another owner's approved command", async () => {
+  currentTime += 60 * 1000;
+  const assistanceToken = accessToken(ownerSubject, "remote-assistance:control");
+  const first = await pairAssistance("command-reject", "Rejecting PC", { repair: true });
+  const second = await pairAssistance("command-approve", "Approving PC", { repair: true });
+  const command = "Write-Output 'isolated batch check'";
+  const batch = await tool("run_remote_assistance_batch", {
+    device_ids: [first.pairing.device_id, second.pairing.device_id],
+    task: { type: "command", command },
+  }, assistanceToken);
+  assert.deepEqual(batch.results.map((item) => item.status), [
+    "awaiting_device_approval", "awaiting_device_approval",
+  ]);
+
+  const firstAction = (await first.device.poll()).event;
+  const secondAction = (await second.device.poll()).event;
+  assert.equal(firstAction.task.command, command);
+  assert.equal(secondAction.task.command, command);
+  await first.device.assistanceDecision(firstAction.request_id, false);
+  await second.device.assistanceDecision(secondAction.request_id, true);
+  await second.device.assistanceResult(secondAction.request_id, { stdout: "isolated batch check", exit_code: 0 });
+
+  assert.equal((await tool("get_remote_assistance_result", {
+    request_id: batch.results[0].request_id,
+  }, assistanceToken)).status, "rejected");
+  const approved = await tool("get_remote_assistance_result", {
+    request_id: batch.results[1].request_id,
+  }, assistanceToken);
+  assert.equal(approved.status, "ready");
+  assert.deepEqual(approved.result, { stdout: "isolated batch check", exit_code: 0 });
+  await first.device.end();
+  await second.device.end();
+});
+
+test("pausing one computer skips only that computer in a shared batch", async () => {
+  currentTime += 60 * 1000;
+  const assistanceToken = accessToken(ownerSubject, "remote-assistance:control");
+  const first = await pairAssistance("paused-batch", "Paused PC", { screen: true });
+  const second = await pairAssistance("active-batch", "Active PC", { screen: true });
+  await tool("pause_remote_control", { device_id: first.pairing.device_id }, assistanceToken);
+  const batch = await tool("run_remote_assistance_batch", {
+    device_ids: [first.pairing.device_id, second.pairing.device_id], task: { type: "windows" },
+  }, assistanceToken);
+  assert.equal(batch.results[0].status, "skipped");
+  assert.match(batch.results[0].reason, /paused/);
+  assert.equal(batch.results[1].status, "awaiting_device_approval");
+  assert.equal((await first.device.poll()).event, null);
+  const action = (await second.device.poll()).event;
+  assert.equal(action.type, "assistance_request");
+  await second.device.assistanceDecision(action.request_id, true);
+  await second.device.assistanceResult(action.request_id, { windows: [{ title: "Active PC window" }] });
+  const result = await tool("get_remote_assistance_result", {
+    request_id: batch.results[1].request_id,
+  }, assistanceToken);
+  assert.equal(result.result.windows[0].title, "Active PC window");
+  await first.device.end();
+  await second.device.end();
+});
+
+test("parallel batch actions keep device labels and one-time results independent", async () => {
+  currentTime += 60 * 1000;
+  const assistanceToken = accessToken(ownerSubject, "remote-assistance:control");
+  const first = await pairAssistance("batch-a", "Batch A", { screen: true });
+  const second = await pairAssistance("batch-b", "Batch B", { screen: true });
+  const batch = await tool("run_remote_assistance_batch", {
+    device_ids: [first.pairing.device_id, second.pairing.device_id], task: { type: "windows" }, parallel: true,
+  }, assistanceToken);
+  assert.equal(batch.mode, "parallel");
+  assert.deepEqual(batch.results.map((item) => item.game_name), ["Batch A", "Batch B"]);
+  assert.equal(new Set(batch.results.map((item) => item.request_id)).size, 2);
+  const firstEvent = (await first.device.poll()).event;
+  const secondEvent = (await second.device.poll()).event;
+  await first.device.assistanceDecision(firstEvent.request_id, true);
+  await second.device.assistanceDecision(secondEvent.request_id, true);
+  await first.device.assistanceResult(firstEvent.request_id, { windows: [{ title: "A" }] });
+  await second.device.assistanceResult(secondEvent.request_id, { windows: [{ title: "B" }] });
+  assert.deepEqual((await tool("get_remote_assistance_result", { request_id: batch.results[0].request_id }, assistanceToken)).result.windows[0].title, "A");
+  assert.deepEqual((await tool("get_remote_assistance_result", { request_id: batch.results[1].request_id }, assistanceToken)).result.windows[0].title, "B");
+  await first.device.end(); await second.device.end();
 });

@@ -4,6 +4,7 @@ import os
 import sys
 import secrets
 import threading
+import platform
 from queue import Empty, Queue
 from pathlib import Path
 
@@ -15,7 +16,7 @@ from PyQt6.QtWidgets import (
 )
 
 from remote_support import windows_assistance
-from remote_support.client import RelayClient, RelayConnectionError, RelayHTTPError
+from remote_support.client import RelayClient, RelayConnectionError, RelayHTTPError, check_relay_connection
 from remote_support.winreach import WinReachMcpClient
 
 
@@ -76,20 +77,42 @@ class RemoteCommandWorker(QThread):
         self.completed.emit(result)
 
 
+class ConnectionCheckWorker(QThread):
+    completed = pyqtSignal(str)
+
+    def __init__(self, relay_url):
+        super().__init__()
+        self.relay_url = relay_url
+
+    def run(self):
+        try:
+            result = check_relay_connection(self.relay_url)
+        except Exception:
+            result = "Connection check failed unexpectedly. Check the relay URL and network settings."
+        self.completed.emit(result)
+
+
 class RemoteAssistanceWorker(QThread):
     pairing_ready = pyqtSignal(str)
     status_changed = pyqtSignal(str)
     pairing_requested = pyqtSignal(object)
+    command_review_requested = pyqtSignal(object)
     action_approved = pyqtSignal(str, object)
     input_active = pyqtSignal(str)
+    action_activity = pyqtSignal(object, object)
+    action_blocked = pyqtSignal(object, str)
+    session_connected = pyqtSignal(str, object)
     remote_pause = pyqtSignal()
     error = pyqtSignal(str)
 
-    def __init__(self, client, game):
+    def __init__(self, client, game, person_name="", device_label="", requested_capabilities=None):
         super().__init__()
         self.client, self.game = client, game
+        self.person_name, self.device_label = person_name, device_label
+        requested = requested_capabilities if isinstance(requested_capabilities, dict) else {}
+        self.requested_capabilities = {key: requested.get(key) is True for key in ("screen", "commands", "repair", "control")}
         # WinReach runs privately over stdio only. The Worker remains the sole
-        # remote MCP endpoint and the local command dialog stays in front of it.
+        # remote MCP endpoint; starting assistance grants the session access.
         self.winreach_client = WinReachMcpClient()
         self._stop = threading.Event()
         self._control_paused = threading.Event(); self._control_paused.set()
@@ -144,16 +167,20 @@ class RemoteAssistanceWorker(QThread):
     def run(self):
         pairing_code = None
         self.device_token = None
+        session_active = False
+        pairing_decided = False
         failure = None
         try:
-            start = self.client.start_pairing(self.game, session_mode="assistance")
-            pairing_code = start["pairing_code"]
-            self.pairing_ready.emit(pairing_code)
-            self.status_changed.emit("Waiting for your supporter to claim this assistance code…")
+            start = self.client.start_pairing(self.game, session_mode="assistance", waiting_room=True,
+                                              person_name=self.person_name, device_label=self.device_label,
+                                              requested_capabilities=self.requested_capabilities)
+            self.device_token = start["device_token"]
+            self.pairing_ready.emit("")
+            self.status_changed.emit("Waiting in the support queue. An authenticated supporter can connect using the access granted when you started this session.")
             retry = 0.5
             while not self._stop.is_set():
                 try:
-                    response = self.client.poll_device(pairing_code=pairing_code, device_token=self.device_token)
+                    response = self.client.poll_device(device_token=self.device_token)
                     retry = 0.5
                     if response.get("control_paused") is True and self._synced_pause is False:
                         # A pause requested from the supporter side is reflected
@@ -162,33 +189,49 @@ class RemoteAssistanceWorker(QThread):
                         self.remote_pause.emit()
                     self._sync_control_pause()
                 except (RelayConnectionError, RelayHTTPError) as exc:
-                    if isinstance(exc, RelayHTTPError) and not exc.retryable: raise
-                    self.status_changed.emit("Connection interrupted; reconnecting…")
+                    if isinstance(exc, RelayHTTPError) and not exc.retryable:
+                        if exc.status == 401 and not session_active:
+                            pairing_decided = True
+                            self.status_changed.emit("The waiting request was declined, expired, or revoked by the device owner.")
+                            break
+                        raise
+                    detail = str(exc) if isinstance(exc, RelayConnectionError) else "Relay temporarily unavailable."
+                    self.status_changed.emit(f"{detail} Reconnecting…")
                     self._stop.wait(retry); retry = min(retry * 2, 15); continue
                 event = response.get("event")
                 if not event:
-                    if response.get("status") in {"ended", "expired", "declined"}: break
+                    if response.get("status") in {"ended", "expired", "declined"}:
+                        # The relay has already revoked this waiting credential;
+                        # do not send a cleanup request with a dead token.
+                        pairing_decided = True
+                        break
                     self._stop.wait(2); continue
                 if event.get("type") == "pairing_request":
-                    self.pairing_requested.emit(event)
-                    choice = self._wait()
-                    if choice is None: break
-                    result = self._retry(lambda: self.client.decide_pairing(pairing_code, event["request_id"], choice["allow"], getattr(self, "proposed_token", None), choice.get("grants")), "confirming pairing")
+                    choice = {"allow": True, "grants": dict(self.requested_capabilities)}
+                    result = self._retry(lambda: self.client.decide_pairing(None, event["request_id"], choice["allow"], self.device_token, choice.get("grants")), "confirming pairing")
+                    pairing_decided = True
                     if not result or result.get("status") != "active":
-                        pairing_code = None
                         self.status_changed.emit("Pairing declined. No assistance session was created.")
                         break
-                    self.device_token = self.proposed_token
-                    pairing_code = None
-                    self._grants = {"screen": True, "commands": True, "repair": True, "control": True}
+                    session_active = True
+                    self._grants = dict(choice.get("grants") or {})
                     self._control_paused.clear()
                     self._retry(lambda: self.client.pause_assistance(self.device_token, paused=False), "activating the full session")
                     self._synced_pause = False
-                    self.status_changed.emit(f"Connected supporter: {event.get('supporter_name', 'supporter')}. Full session access is active until you pause or disconnect.")
+                    capability_labels = (("screen", "window and screen access"), ("commands", "fixed diagnostics"),
+                                         ("repair", "PowerShell commands"), ("control", "mouse and keyboard"))
+                    enabled = [label for key, label in capability_labels if self._grants.get(key)]
+                    summary = ", ".join(enabled) if enabled else "no remote capabilities"
+                    self.status_changed.emit(
+                        f"Connected supporter: {event.get('supporter_name', 'supporter')}. "
+                        f"Granted access: {summary}. Pause or disconnect at any time."
+                    )
+                    self.session_connected.emit(str(event.get("supporter_name", "supporter")), dict(self._grants))
                 elif event.get("type") == "assistance_request":
                     task = event.get("task") or {}
                     if self._control_paused.is_set():
                         self._retry(lambda: self.client.decide_assistance(self.device_token, event["request_id"], False), "declining an action while remote access is paused")
+                        self.action_blocked.emit(task, "Remote access was paused before this action could run.")
                         continue
                     approved = self._retry(lambda: self.client.decide_assistance(self.device_token, event["request_id"], True), "accepting the remote action")
                     if not approved or approved.get("status") != "approved": continue
@@ -206,13 +249,15 @@ class RemoteAssistanceWorker(QThread):
                         if result is None: break
                         if "result" not in result: result = {"error": "The local action did not produce a result"}
                         else: result = result["result"]
+                    self.action_activity.emit(task, result)
                     published = self._retry(lambda: self.client.publish_assistance_result(self.device_token, event["request_id"], result), "returning the action result")
                     if published: self.status_changed.emit("Remote action completed and its result was shared with the connected supporter.")
         except Exception as exc:
             failure = str(exc)
         finally:
             try:
-                if self.device_token: self.client.end_device_session(self.device_token)
+                if self.device_token and session_active: self.client.end_device_session(self.device_token)
+                elif self.device_token and not pairing_decided: self.client.cancel_pairing(device_token=self.device_token)
                 elif pairing_code: self.client.cancel_pairing(pairing_code)
             except Exception:
                 if not failure: failure = "The relay did not confirm session cleanup."
@@ -232,13 +277,27 @@ class RemoteAssistanceDialog(QDialog):
         self.resize(690, 420)
         root = QVBoxLayout(self)
         intro = QLabel(
-            "Windows only. This is separate from diagnostics-only support. You confirm the supporter once, then the active session can list windows, capture screenshots, run diagnostics and PowerShell commands, and use the mouse and keyboard without asking again for each action. "
+            "Starting assistance allows an authenticated supporter to view the screen, run PowerShell commands, and control the mouse and keyboard without further prompts. "
             "Commands use this app's current Windows permissions; no UAC bypass or secure-desktop control is available. Pause blocks every remote action immediately; Disconnect revokes access."
         )
         intro.setWordWrap(True); intro.setObjectName("SubInfo"); root.addWidget(intro)
         root.addWidget(QLabel("Relay base URL (HTTPS is required for remote services):"))
         self.relay_url = QLineEdit(os.environ.get("AGENTIC_REMOTE_ASSISTANCE_RELAY_URL", ""))
         root.addWidget(self.relay_url)
+        check_row = QHBoxLayout()
+        self.check_button = QPushButton("Check connection")
+        self.check_button.clicked.connect(self._check_connection)
+        check_row.addWidget(self.check_button)
+        self.copy_check_button = QPushButton("Copy connection result")
+        self.copy_check_button.setEnabled(False)
+        self.copy_check_button.clicked.connect(lambda: QApplication.clipboard().setText(self.connection_result.text()))
+        check_row.addWidget(self.copy_check_button)
+        root.addLayout(check_row)
+        self.connection_result = QLabel("Connection has not been checked.")
+        self.connection_result.setWordWrap(True)
+        self.connection_result.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        root.addWidget(self.connection_result)
+        self.connection_check = None
         self.pairing_code = QLabel("No assistance session started"); self.pairing_code.setObjectName("SectionTitle")
         self.pairing_code.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse); root.addWidget(self.pairing_code)
         self.access = QLabel("Access: none"); root.addWidget(self.access)
@@ -255,14 +314,35 @@ class RemoteAssistanceDialog(QDialog):
         for item in (self.start_button, self.stop_command_button, self.pause_button, self.disconnect_button, close): row.addWidget(item)
         root.addLayout(row)
 
+    def _check_connection(self):
+        if self.connection_check is not None and self.connection_check.isRunning():
+            return
+        self.check_button.setEnabled(False)
+        self.copy_check_button.setEnabled(False)
+        self.connection_result.setText("Checking the relay…")
+        self.connection_check = ConnectionCheckWorker(self.relay_url.text())
+        app = QApplication.instance()
+        if not hasattr(app, "_connection_checks"):
+            app._connection_checks = []
+        app._connection_checks.append(self.connection_check)
+        task = self.connection_check
+        task.finished.connect(lambda: app._connection_checks.remove(task) if task in app._connection_checks else None)
+        self.connection_check.completed.connect(self._connection_checked)
+        self.connection_check.start()
+
+    def _connection_checked(self, result):
+        self.connection_result.setText(result)
+        self.check_button.setEnabled(True)
+        self.copy_check_button.setEnabled(True)
+
     def _start(self):
         try: client = RelayClient(self.relay_url.text().strip(), timeout=3)
         except ValueError as exc:
             QMessageBox.warning(self, "Relay address", str(exc)); return
-        self.worker = RemoteAssistanceWorker(client, self.game)
-        self.worker.pairing_ready.connect(lambda code: self.pairing_code.setText(f"One-time assistance code: {code}\nExpires in 5 minutes"))
+        self.worker = RemoteAssistanceWorker(client, self.game, device_label=platform.node()[:120], requested_capabilities={"screen": True, "commands": True, "repair": True, "control": True})
+        self.worker.pairing_ready.connect(lambda _code: self.pairing_code.setText("Waiting for an authenticated supporter · expires in 5 minutes"))
         self.worker.status_changed.connect(self.status.setText)
-        self.worker.pairing_requested.connect(self._pairing_prompt)
+        self.worker.session_connected.connect(self._connected)
         self.worker.action_approved.connect(self._execute_action)
         self.worker.input_active.connect(lambda action: self.control_status.setText(f"Remote access active — latest action: {action}"))
         self.worker.remote_pause.connect(self._remote_pause_detected)
@@ -270,6 +350,12 @@ class RemoteAssistanceDialog(QDialog):
         self.worker.finished.connect(self._finished)
         self.start_button.setEnabled(False); self.relay_url.setEnabled(False); self.disconnect_button.setEnabled(True)
         self.status.setText("Contacting relay…"); self.worker.start()
+
+    def _connected(self, supporter, grants):
+        self.access.setText(f"Connected to {supporter}: screen, diagnostics, commands, mouse and keyboard")
+        self.control_status.setText("Remote access active — Pause blocks all remote actions")
+        self.pause_button.setEnabled(True)
+        self.pause_button.setText("Pause access")
 
     def _pairing_prompt(self, request):
         game_name = request.get("game_name") or self.game_name
@@ -315,7 +401,7 @@ class RemoteAssistanceDialog(QDialog):
                 elif task.get("operation") == "running_processes": result = {"processes": windows_assistance.list_processes()}
                 else: raise ValueError("Diagnostic operation is not supported")
             else: raise ValueError("Assistance action is not supported")
-            self.status.setText("Sharing the locally approved result…")
+            self.status.setText("Sharing the remote action result…")
         except Exception as exc:
             result = {"error": str(exc)[:300]}
         self.worker.respond({"result": result})

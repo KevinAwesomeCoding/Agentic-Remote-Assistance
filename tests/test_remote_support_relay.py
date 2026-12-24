@@ -119,7 +119,7 @@ class RemoteSupportRelayTests(unittest.TestCase):
         tools = response["result"]["tools"]
         self.assertEqual(
             {tool["name"] for tool in tools},
-            {"pair_device", "list_devices", "request_diagnostics", "get_diagnostics", "end_diagnostics_session",
+            {"list_join_requests", "clear_expired_join_requests", "accept_join_request", "accept_join_requests", "deny_join_request", "deny_join_requests", "run_remote_assistance_batch", "pair_device", "list_devices", "request_diagnostics", "get_diagnostics", "end_diagnostics_session",
              "list_remote_windows", "capture_remote_screen", "run_remote_diagnostic", "send_remote_input",
              "run_remote_command", "remote_accessibility",
              "get_remote_assistance_result", "pause_remote_control", "end_remote_assistance"},

@@ -1,10 +1,12 @@
-"""HTTP client used by the visible, consent-driven session UI."""
+"""HTTP client used by the host process's visible, consent-driven session UI."""
 
 from __future__ import annotations
 
 import json
 import http.client
 import socket
+import ssl
+import time
 import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
@@ -19,6 +21,53 @@ class RelayHTTPError(RuntimeError):
 
 class RelayConnectionError(RuntimeError):
     """A transient transport failure; callers may retry the same operation."""
+
+
+def connection_message(exc):
+    """Describe transport failures without exposing URLs or credentials."""
+    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    if isinstance(reason, ssl.SSLCertVerificationError):
+        return "TLS certificate verification failed. Check Windows date, time and trusted certificates."
+    if isinstance(reason, ssl.SSLError):
+        return "TLS handshake failed. Check your network or HTTPS proxy."
+    if isinstance(reason, (TimeoutError, socket.timeout)):
+        return "The support relay connection timed out."
+    if isinstance(reason, socket.gaierror):
+        return "DNS could not resolve the support relay."
+    if isinstance(reason, OSError):
+        return f"Could not reach the support relay ({type(reason).__name__}, code {reason.errno or 'unknown'})."
+    return "Could not reach the support relay. Check your network or proxy settings."
+
+
+def check_relay_connection(base_url, *, timeout=8):
+    """Check public relay metadata without creating a session or sending credentials."""
+    try:
+        client = RelayClient(base_url.strip(), timeout=timeout)
+        parsed = urlsplit(client.base_url)
+        if parsed.username or parsed.password or parsed.query or parsed.fragment:
+            return "Invalid relay URL: remove credentials, query strings, and fragments."
+        request = urllib.request.Request(client.base_url + "/.well-known/oauth-protected-resource",
+                                         headers={"User-Agent": "AgenticRemoteAssistance/1.0", "Cache-Control": "no-store"})
+        started = time.monotonic()
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            body = response.read(65537)
+            status = response.status
+        if len(body) > 65536:
+            return "Relay replied, but its metadata was unexpectedly large. Check the relay URL."
+        try:
+            metadata = json.loads(body)
+        except (ValueError, UnicodeError):
+            return f"HTTP {status}: the server responded, but it is not a recognized assistance relay."
+        if not isinstance(metadata, dict) or not metadata.get("resource") or not metadata.get("authorization_servers"):
+            return f"HTTP {status}: relay metadata is incomplete. Check the relay URL and server configuration."
+        elapsed = int((time.monotonic() - started) * 1000)
+        return f"Relay reachable (HTTP {status}, {elapsed} ms). Start assistance, then ask the supporter to check the waiting room."
+    except ValueError as exc:
+        return f"Invalid relay URL: {exc}"
+    except urllib.error.HTTPError as exc:
+        return f"The server returned HTTP {exc.code}. Check the relay address and any network or proxy restrictions."
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+        return connection_message(exc)
 
 
 class RelayClient:
@@ -60,15 +109,25 @@ class RelayClient:
             except Exception:
                 message = "Relay request failed"
             raise RelayHTTPError(exc.code, message) from exc
-        except (urllib.error.URLError, TimeoutError, socket.timeout, http.client.HTTPException, ConnectionError) as exc:
-            raise RelayConnectionError("Could not reach the support relay") from exc
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+            raise RelayConnectionError(connection_message(exc)) from exc
 
-    def start_pairing(self, game, session_mode="diagnostics", platform="Windows"):
+    def start_pairing(self, game, session_mode="diagnostics", platform="Windows", waiting_room=False,
+                      device_label=None, person_name=None, requested_capabilities=None):
         if game is None:
             game_id, game_name = "windows-general", "Windows PC (general assistance)"
         else:
             game_id, game_name = game.id, game.name
-        return self.post("/v1/device/pairing", {"game_id": game_id, "game_name": game_name, "session_mode": session_mode, "platform": platform})
+        payload = {"game_id": game_id, "game_name": game_name,
+                   "device_label": str(device_label or socket.gethostname())[:120],
+                   "person_name": str(person_name or "")[:120], "session_mode": session_mode,
+                   "platform": platform, "waiting_room": bool(waiting_room)}
+        if isinstance(requested_capabilities, dict):
+            payload["requested_capabilities"] = {
+                name: requested_capabilities.get(name) is True
+                for name in ("screen", "commands", "repair", "control")
+            }
+        return self.post("/v1/device/pairing", payload)
 
     def poll_device(self, *, pairing_code=None, device_token=None):
         return self.post("/v1/device/poll", {"pairing_code": pairing_code, "device_token": device_token})
@@ -76,8 +135,8 @@ class RelayClient:
     def decide_pairing(self, pairing_code, request_id, allow, device_token=None, grants=None):
         return self.post("/v1/device/pairing-decision", {"pairing_code": pairing_code, "request_id": request_id, "allow": bool(allow), "device_token": device_token, "grants": grants or {}})
 
-    def cancel_pairing(self, pairing_code):
-        return self.post("/v1/device/cancel", {"pairing_code": pairing_code})
+    def cancel_pairing(self, pairing_code=None, device_token=None):
+        return self.post("/v1/device/cancel", {"pairing_code": pairing_code, "device_token": device_token})
 
     def decide_diagnostics(self, device_token, request_id, allow, include_logs=False):
         return self.post("/v1/device/diagnostics-decision", {"device_token": device_token, "request_id": request_id, "allow": bool(allow), "include_logs": bool(include_logs)})
@@ -111,6 +170,24 @@ class RelayClient:
 
     def supporter_pair(self, pairing_code):
         return self.supporter_call("pair_device", {"pairing_code": pairing_code})
+
+    def supporter_list_join_requests(self):
+        return self.supporter_call("list_join_requests", {})["requests"]
+
+    def supporter_clear_expired_join_requests(self):
+        return self.supporter_call("clear_expired_join_requests", {})
+
+    def supporter_accept_join_request(self, device_id, requested_capabilities=None):
+        return self.supporter_call("accept_join_request", {"device_id": device_id, "requested_capabilities": requested_capabilities or {}})
+
+    def supporter_accept_join_requests(self, requests):
+        return self.supporter_call("accept_join_requests", {"requests": list(requests)})
+
+    def supporter_deny_join_request(self, device_id):
+        return self.supporter_call("deny_join_request", {"device_id": device_id})
+
+    def supporter_deny_join_requests(self, device_ids):
+        return self.supporter_call("deny_join_requests", {"device_ids": list(device_ids)})
 
     def supporter_list_devices(self):
         return self.supporter_call("list_devices", {})["devices"]
@@ -150,3 +227,6 @@ class RelayClient:
 
     def supporter_end_assistance(self, device_id):
         return self.supporter_call("end_remote_assistance", {"device_id": device_id})
+
+    def supporter_run_assistance_batch(self, device_ids, task, parallel=False):
+        return self.supporter_call("run_remote_assistance_batch", {"device_ids": list(device_ids), "task": dict(task), "parallel": bool(parallel)})

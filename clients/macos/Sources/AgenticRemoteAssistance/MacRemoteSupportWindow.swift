@@ -8,13 +8,15 @@ struct MacRemoteSupportWindow: View {
     @ObservedObject private var controller: MacRemoteSupportController
     @State private var selectedMode: MacSupportMode = .assistance
     @State private var selectedTargetID = MacSupportTarget.thisMac.id
-    @State private var allowScreen = false
-    @State private var allowDiagnostics = false
-    @State private var allowShell = false
-    @State private var allowInput = false
+    @State private var allowScreen = true
+    @State private var allowDiagnostics = true
+    @State private var allowShell = true
+    @State private var allowInput = true
     @State private var permissionPreflightRequest: MacSupportPreflightRequest?
     @State private var showPairingConsent = false
     @State private var showReportConsent = false
+    @State private var checkingConnection = false
+    @State private var connectionResult = "Connection has not been checked."
 
     init(model: AppModel) {
         self.model = model
@@ -32,7 +34,10 @@ struct MacRemoteSupportWindow: View {
     }
 
     private var selectedGrants: MacSupportGrants {
-        MacSupportGrants(screen: allowScreen, diagnostics: allowDiagnostics, shell: allowShell, input: allowInput)
+        if selectedMode == .assistance {
+            return MacSupportGrants(screen: true, diagnostics: true, shell: true, input: true)
+        }
+        return MacSupportGrants(screen: allowScreen, diagnostics: allowDiagnostics, shell: allowShell, input: allowInput)
     }
 
     var body: some View {
@@ -102,11 +107,12 @@ struct MacRemoteSupportWindow: View {
             .frame(minWidth: 460, minHeight: 420)
         }
         .onChange(of: controller.pendingPairing != nil) { _, waiting in
-            if waiting {
-                allowScreen = controller.grants.screen
-                allowDiagnostics = controller.grants.diagnostics
-                allowShell = controller.grants.shell
-                allowInput = controller.grants.input
+            if waiting && controller.activeMode == .diagnostics {
+                let requested = controller.pendingPairing?["requested_capabilities"] as? [String: Any] ?? [:]
+                allowScreen = requested["screen"] as? Bool ?? controller.grants.screen
+                allowDiagnostics = requested["commands"] as? Bool ?? controller.grants.diagnostics
+                allowShell = requested["repair"] as? Bool ?? controller.grants.shell
+                allowInput = requested["control"] as? Bool ?? controller.grants.input
                 showPairingConsent = true
             }
         }
@@ -120,7 +126,9 @@ struct MacRemoteSupportWindow: View {
 
     private var startPanel: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("Choose the connection type and permissions before sharing a one-time code.")
+            Text(selectedMode == .assistance
+                 ? "Starting assistance allows an authenticated supporter to view the screen, run shell commands, and control this Mac without further prompts."
+                 : "Choose diagnostics-only support. You will share a one-time code and approve each report separately.")
                 .font(.callout).foregroundStyle(.secondary)
             Picker("Session type", selection: $selectedMode) {
                 ForEach(MacSupportMode.allCases) { mode in Text(mode.label).tag(mode) }
@@ -136,6 +144,22 @@ struct MacRemoteSupportWindow: View {
                 .textFieldStyle(.roundedBorder)
                 .disabled(controller.isRunning)
 
+            HStack {
+                Button("Check connection") {
+                    checkingConnection = true
+                    let address = controller.relayURL
+                    Task {
+                        connectionResult = await Self.checkRelay(address)
+                        checkingConnection = false
+                    }
+                }.disabled(checkingConnection)
+                Button("Copy connection result") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(connectionResult, forType: .string)
+                }
+            }
+            Text(connectionResult).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+
             if selectedMode == .diagnostics {
                 GroupBox("Diagnostics-only access") {
                     VStack(alignment: .leading, spacing: 8) {
@@ -145,13 +169,10 @@ struct MacRemoteSupportWindow: View {
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }
             } else {
-                GroupBox("Permissions to request") {
+                GroupBox("Access granted when you start") {
                     VStack(alignment: .leading, spacing: 8) {
-                        Toggle("Window list and screen capture", isOn: $allowScreen)
-                        Toggle("Fixed read-only diagnostics", isOn: $allowDiagnostics)
-                        Toggle("Run shell commands as my Mac user", isOn: $allowShell)
-                        Toggle("App, mouse and keyboard control", isOn: $allowInput)
-                        Text("You approve selected capabilities once when pairing. Requests within those capabilities run without another prompt until you pause or disconnect. App control can operate accessible controls in the background; mouse and keyboard input remains available for games and canvas-based apps. App control requires Accessibility; global mouse and keyboard events may also need separate Device Control access.")
+                        Text("Window and screen capture, diagnostics, shell commands, app control, mouse and keyboard.")
+                        Text("Access continues until you pause or disconnect. macOS Screen Recording and Accessibility permissions may be required; commands run with this app's user permissions.")
                             .font(.caption).foregroundStyle(.secondary)
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -170,30 +191,54 @@ struct MacRemoteSupportWindow: View {
         }
     }
 
-    private func beginSession() {
-        Task {
-            let checkScreenCapture = selectedMode == .assistance && selectedGrants.screen
-            var permissions = await MacSupportSystemPermissions.current(checkScreenCapture: checkScreenCapture)
-            let missing = permissions.missing(for: selectedMode, grants: selectedGrants)
-            guard !missing.isEmpty else {
-                controller.start(mode: selectedMode, target: selectedTarget, grants: selectedGrants)
-                return
-            }
-
-            // Ask macOS from the same app bundle that will use the permission.
-            for permission in missing { permission.requestFromCurrentApp() }
-            permissions = await MacSupportSystemPermissions.current(checkScreenCapture: checkScreenCapture)
-            let stillMissing = permissions.missing(for: selectedMode, grants: selectedGrants)
-            guard !stillMissing.isEmpty else {
-                controller.start(mode: selectedMode, target: selectedTarget, grants: selectedGrants)
-                return
-            }
-            permissionPreflightRequest = MacSupportPreflightRequest(grants: selectedGrants, missingPermissions: stillMissing)
+    private static func checkRelay(_ address: String) async -> String {
+        guard let parts = URLComponents(string: address.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let host = parts.host, parts.user == nil, parts.password == nil,
+              parts.query == nil, parts.fragment == nil,
+              parts.scheme == "https" || (parts.scheme == "http" && ["localhost", "127.0.0.1", "::1"].contains(host)),
+              let url = URL(string: address.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/.well-known/oauth-protected-resource") else {
+            return "Invalid relay URL. Use HTTPS without credentials, query strings, or fragments."
         }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 8
+        request.setValue("AgenticRemoteAssistance/1.0", forHTTPHeaderField: "User-Agent")
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse else { return "The server returned an unreadable response." }
+            guard (200..<300).contains(http.statusCode) else { return "The server returned HTTP \(http.statusCode). Check the relay URL and network restrictions." }
+            guard data.count <= 65536, let metadata = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  metadata["resource"] != nil, metadata["authorization_servers"] != nil else {
+                return "The server replied, but its relay metadata is missing or invalid."
+            }
+            return "Relay reachable (HTTP \(http.statusCode)). Start assistance, then ask the supporter to check the waiting room."
+        } catch {
+            let code = (error as NSError).code
+            switch code {
+            case NSURLErrorTimedOut: return "The relay connection timed out. Check the network or proxy."
+            case NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed: return "DNS could not resolve the relay. Check the relay address and DNS."
+            case NSURLErrorServerCertificateUntrusted, NSURLErrorServerCertificateHasBadDate, NSURLErrorSecureConnectionFailed:
+                return "The secure connection failed. Check the Mac's date, network, and trusted certificates."
+            default: return "Could not reach the relay (network error \(code)). Check the connection or proxy."
+            }
+        }
+    }
+
+    private func beginSession() {
+        controller.start(mode: selectedMode, target: selectedTarget, grants: selectedGrants)
     }
 
     private var activePanel: some View {
         VStack(alignment: .leading, spacing: 14) {
+            if controller.activeMode == .assistance && !controller.isConnected && controller.pendingPairing == nil {
+                GroupBox("Waiting room") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Label("Request is visible to the authenticated support MCP", systemImage: "person.2.wave.2")
+                            .font(.callout.weight(.semibold))
+                        Text("Your computer and selected target are listed for five minutes. An authenticated supporter can connect with the access granted when you started.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
             if let code = controller.pairingCode {
                 GroupBox("One-time pairing code") {
                     VStack(alignment: .leading, spacing: 8) {
@@ -232,10 +277,30 @@ struct MacRemoteSupportWindow: View {
             if let pairing = controller.pendingPairing {
                 GroupBox("Pairing request") {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("\(pairing["supporter_name"] as? String ?? "A supporter") is requesting \(pairing["session_mode"] as? String == "assistance" ? "remote assistance" : "diagnostics access") for \(pairing["game_name"] as? String ?? selectedTarget.name).")
+                        Text("\(pairing["supporter_name"] as? String ?? "A supporter") is requesting \(pairing["session_mode"] as? String == "assistance" ? "remote assistance" : "diagnostics access") for \(pairing["game_name"] as? String ?? selectedTarget.name) on \(pairing["device_label"] as? String ?? "this Mac").")
+                        if let person = pairing["person_name"] as? String, !person.isEmpty {
+                            Text("Device owner label: \(person)").font(.caption).foregroundStyle(.secondary)
+                        }
                         Button("Review identity and permissions…") { showPairingConsent = true }
                             .buttonStyle(.borderedProminent)
                     }.frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+
+            if let command = controller.pendingCommand,
+               let task = command["task"] as? [String: Any],
+               let shell = task["command"] as? String {
+                GroupBox("Review this exact shell command") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(shell).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        HStack {
+                            Button("Decline command", role: .destructive) { controller.declinePendingCommand() }
+                            Spacer()
+                            Button("Run this command once") { controller.approvePendingCommand() }
+                                .buttonStyle(.borderedProminent)
+                        }
+                    }
                 }
             }
 
@@ -265,6 +330,53 @@ struct MacRemoteSupportWindow: View {
                 }
                 .buttonStyle(.bordered)
             }
+
+            GroupBox {
+                if controller.activityLog.isEmpty {
+                    Text("Activity will appear here during the session.")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.vertical, 6)
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 2) {
+                            ForEach(Array(controller.activityLog.reversed())) { entry in
+                                DisclosureGroup {
+                                    Text(entry.details)
+                                        .font(.caption.monospaced())
+                                        .textSelection(.enabled)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .padding(.leading, 6)
+                                        .padding(.vertical, 4)
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        Text(entry.timestamp.formatted(date: .omitted, time: .shortened))
+                                            .monospacedDigit()
+                                            .foregroundStyle(.secondary)
+                                            .frame(width: 82, alignment: .leading)
+                                        Text(entry.title)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                    }
+                                    .font(.caption)
+                                    .contentShape(Rectangle())
+                                }
+                                .padding(.vertical, 1)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+            } label: {
+                HStack {
+                    Text("Activity").font(.headline)
+                    Spacer()
+                    Text("LIVE · session only · newest first · select an entry for details")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+            .frame(height: 250)
         }
     }
 

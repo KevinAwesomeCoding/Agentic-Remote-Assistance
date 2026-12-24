@@ -13,7 +13,9 @@ This repository also builds standalone Windows and macOS host apps. See [Windows
 
 ## Safety model
 
-Remote actions require an owner-started session and explicit capability grants. The device owner can pause or disconnect. Requests are bounded and expire; the service does not provide an unauthenticated shell or bypass OS login, elevation prompts, protected desktop surfaces, or native permissions. Shell and input capabilities can still affect files and applications accessible to the local account, so only grant them to a trusted supporter.
+Starting remote assistance grants the authenticated supporter screen access, diagnostics, shell commands, and input for that session. After the supporter accepts the waiting-room request, the host pairs automatically and does not prompt for each action. The owner can pause or disconnect. Operating-system permissions and the app user's privileges still apply.
+
+Both host apps provide **Check connection** before starting a session. It checks the relay's public metadata without creating a session or sending a credential, reports common network failures, and lets the owner copy the result for troubleshooting. A reachable relay does not prove supporter authentication, pairing, or remote control works.
 
 Diagnostics-only and assistance scopes are separate: `remote-assistance:diagnostics` and `remote-assistance:control`. Keep OAuth secrets and local Cloudflare state out of git.
 
@@ -26,7 +28,7 @@ Push a `v*` tag to build a Windows per-user installer and a macOS DMG, then atta
 Requirements: Python 3.9+ for the Python components, Node.js 24+ for the pinned WinReach runtime, and Wrangler for Cloudflare development/deployment. The macOS app builds on macOS 14 or newer; the Windows installer builds on Windows x64 with Python 3.11, Node.js 24, and Inno Setup 6.
 
 ```sh
-python -m unittest tests.test_remote_support_relay
+python -m unittest discover -s tests
 node --test remote_support/cloudflare/test/worker.test.mjs
 npm ci --prefix remote_support/winreach --omit=dev --ignore-scripts --no-audit --no-fund
 ```

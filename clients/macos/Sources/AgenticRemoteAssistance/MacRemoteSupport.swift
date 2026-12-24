@@ -219,6 +219,13 @@ enum MacRemoteSupportError: LocalizedError {
     }
 }
 
+struct MacSupportActivity: Identifiable {
+    let id = UUID()
+    let timestamp: Date
+    let title: String
+    let details: String
+}
+
 @MainActor
 final class MacRemoteSupportController: ObservableObject {
     @Published var relayURL = UserDefaults.standard.string(forKey: "agenticRemoteAssistanceRelayURL") ?? ""
@@ -231,8 +238,10 @@ final class MacRemoteSupportController: ObservableObject {
     @Published private(set) var isConnected = false
     @Published private(set) var accessWarning: String?
     @Published private(set) var lastAction: String?
+    @Published private(set) var activityLog: [MacSupportActivity] = []
     @Published var pendingPairing: [String: Any]?
     @Published var pendingDiagnostics: [String: Any]?
+    @Published var pendingCommand: [String: Any]?
     @Published var includeLogsForPendingReport = false
 
     private var relay: MacRelayClient?
@@ -263,6 +272,7 @@ final class MacRemoteSupportController: ObservableObject {
             self.isPaused = true
             self.stopRequested = false
             self.accessWarning = nil
+            activityLog.removeAll(keepingCapacity: true)
             self.status = "Contacting relay…"
             pollTask = Task { await runSession() }
         } catch {
@@ -273,7 +283,6 @@ final class MacRemoteSupportController: ObservableObject {
     func approvePairing(_ grants: MacSupportGrants) {
         guard let request = pendingPairing,
               let requestID = request["request_id"] as? String,
-              let code = pairingCodeValue,
               let relay else { return }
         pendingPairing = nil
         Task {
@@ -284,11 +293,12 @@ final class MacRemoteSupportController: ObservableObject {
                 warnings.append(Self.permissionWarning(.accessibility))
             }
             do {
-                let token = try Self.randomDeviceToken()
-                _ = try await relay.postRetry("/v1/device/pairing-decision", [
-                    "pairing_code": code, "request_id": requestID, "allow": true,
+                let token = try deviceToken ?? Self.randomDeviceToken()
+                var credential: [String: Any] = ["request_id": requestID, "allow": true,
                     "device_token": token, "grants": approved.relayValue,
-                ])
+                ]
+                if deviceToken == nil, let code = pairingCodeValue { credential["pairing_code"] = code }
+                _ = try await relay.postRetry("/v1/device/pairing-decision", credential)
                 deviceToken = token
                 pairingCodeValue = nil
                 pairingCode = nil
@@ -298,6 +308,15 @@ final class MacRemoteSupportController: ObservableObject {
                 isConnected = true
                 accessWarning = warnings.isEmpty ? nil : warnings.joined(separator: " ")
                 status = "Connected to \(supporterName ?? "your supporter") · \(mode.label)"
+                let enabled = [
+                    approved.screen ? "screen capture" : nil,
+                    approved.diagnostics ? "diagnostics" : nil,
+                    approved.shell ? "shell commands" : nil,
+                    approved.input ? "app and input control" : nil,
+                ].compactMap { $0 }.joined(separator: ", ")
+                let supporter = supporterName ?? "Your supporter"
+                let capabilityDetails = enabled.isEmpty ? "Diagnostics-only session." : "Enabled capabilities: \(enabled)."
+                recordActivity("Supporter connected", details: "\(supporter) connected. \(capabilityDetails)")
             } catch {
                 status = "Could not approve pairing: \(error.localizedDescription)"
             }
@@ -307,15 +326,16 @@ final class MacRemoteSupportController: ObservableObject {
     func declinePairing() {
         guard let request = pendingPairing,
               let requestID = request["request_id"] as? String,
-              let code = pairingCodeValue,
               let relay else { pendingPairing = nil; return }
         pendingPairing = nil
         Task {
             do {
-                _ = try await relay.post("/v1/device/pairing-decision", [
-                    "pairing_code": code, "request_id": requestID, "allow": false,
-                ])
+                var credential: [String: Any] = ["request_id": requestID, "allow": false]
+                if let deviceToken { credential["device_token"] = deviceToken }
+                else if let code = pairingCodeValue { credential["pairing_code"] = code }
+                _ = try await relay.post("/v1/device/pairing-decision", credential)
                 status = "Pairing declined"
+                recordActivity("Pairing request declined", details: "The supporter was not connected.")
                 await finishLocally()
             } catch { status = "Could not decline pairing: \(error.localizedDescription)" }
         }
@@ -339,8 +359,11 @@ final class MacRemoteSupportController: ObservableObject {
                 ])
                 handledReportID = requestID
                 status = "Approved report shared with \(supporterName ?? "your supporter")" + (includeLogs ? " (logs included)" : "")
+                recordActivity(includeLogs ? "Log access used" : "System diagnostics shared",
+                               details: includeLogs ? "Installer logs were included in the approved report for \(target.name)." : "Approved diagnostics report shared for \(target.name); logs were not included.")
             } catch {
                 status = "Could not share diagnostics: \(error.localizedDescription)"
+                recordActivity("Diagnostics report failed", details: error.localizedDescription)
             }
         }
     }
@@ -358,7 +381,38 @@ final class MacRemoteSupportController: ObservableObject {
                 ])
                 handledReportID = requestID
                 status = "Diagnostics request declined"
+                recordActivity("Diagnostics request declined", details: "The requested report for \(target.name) was not shared.")
             } catch { status = "Could not decline report: \(error.localizedDescription)" }
+        }
+    }
+
+    func approvePendingCommand() {
+        guard let event = pendingCommand,
+              let requestID = event["request_id"] as? String,
+              let task = event["task"] as? [String: Any],
+              let deviceToken, let relay else { return }
+        pendingCommand = nil
+        Task {
+            do {
+                _ = try await relay.postRetry("/v1/device/assistance-decision", ["device_token": deviceToken, "request_id": requestID, "allow": true])
+                await performApprovedAssistance(task, requestID: requestID, relay: relay, deviceToken: deviceToken)
+            } catch {
+                status = "Could not start the approved command: \(error.localizedDescription)"
+                recordActivity("Shell command could not start", details: "The owner-approved command was not started.")
+            }
+        }
+    }
+
+    func declinePendingCommand() {
+        guard let event = pendingCommand,
+              let requestID = event["request_id"] as? String,
+              let task = event["task"] as? [String: Any],
+              let deviceToken, let relay else { pendingCommand = nil; return }
+        pendingCommand = nil
+        Task {
+            _ = try? await relay.post("/v1/device/assistance-decision", ["device_token": deviceToken, "request_id": requestID, "allow": false])
+            status = "Shell command declined"
+            recordActivity("Shell command declined", details: Self.activityDetails(for: task, result: nil, error: "The owner declined this exact command."))
         }
     }
 
@@ -367,7 +421,14 @@ final class MacRemoteSupportController: ObservableObject {
         let next = !isPaused
         // Stop local control before doing any network work.
         isPaused = next
+        if next, let command = pendingCommand, let requestID = command["request_id"] as? String {
+            pendingCommand = nil
+            Task { _ = try? await relay.post("/v1/device/assistance-decision", ["device_token": deviceToken, "request_id": requestID, "allow": false]) }
+        }
+        recordActivity(next ? "Access paused on this Mac" : "Access resumed on this Mac",
+                       details: next ? "Remote actions are blocked until access is resumed." : "Remote actions are available again within the granted capabilities.")
         if next {
+            declinePendingCommand()
             Task { await shellRunner.cancel() }
             MacRemoteAccessibility.clear()
         }
@@ -383,7 +444,10 @@ final class MacRemoteSupportController: ObservableObject {
     }
 
     func disconnect() {
-        guard pollTask != nil || isConnected || pairingCodeValue != nil else { return }
+        guard pollTask != nil || isConnected || pairingCodeValue != nil || deviceToken != nil else { return }
+        if isConnected {
+            recordActivity("Access disconnected on this Mac", details: "The owner ended the support session.")
+        }
         stopRequested = true
         isPaused = true
         MacRemoteAccessibility.clear()
@@ -391,11 +455,17 @@ final class MacRemoteSupportController: ObservableObject {
         let activeRelay = relay
         let token = deviceToken
         let code = pairingCodeValue
+        let wasConnected = isConnected
+        if let command = pendingCommand, let requestID = command["request_id"] as? String, let token = deviceToken {
+            Task { _ = try? await activeRelay?.post("/v1/device/assistance-decision", ["device_token": token, "request_id": requestID, "allow": false]) }
+        }
+        pendingCommand = nil
         pollTask?.cancel()
         pollTask = nil
         Task {
             if let activeRelay {
-                if let token { _ = try? await activeRelay.post("/v1/device/end", ["device_token": token]) }
+                if let token, wasConnected { _ = try? await activeRelay.post("/v1/device/end", ["device_token": token]) }
+                else if let token { _ = try? await activeRelay.post("/v1/device/cancel", ["device_token": token]) }
                 else if let code { _ = try? await activeRelay.post("/v1/device/cancel", ["pairing_code": code]) }
             }
             await finishLocally()
@@ -405,29 +475,48 @@ final class MacRemoteSupportController: ObservableObject {
     private func runSession() async {
         guard let relay else { return }
         do {
+            let waitingRoom = mode == .assistance
             let response = try await relay.post("/v1/device/pairing", [
                 "game_id": target.id, "game_name": target.name,
-                "session_mode": mode.rawValue, "platform": "macOS",
+                "device_label": Host.current().localizedName ?? "This Mac", "person_name": "",
+                "session_mode": mode.rawValue, "platform": "macOS", "waiting_room": waitingRoom,
+                "requested_capabilities": mode == .assistance ? grants.relayValue : [:],
             ])
-            guard let code = response["pairing_code"] as? String else { throw MacRemoteSupportError.malformed("Relay did not return a pairing code") }
-            pairingCodeValue = code
-            pairingCode = code
-            status = "Waiting for your supporter to claim the one-time code…"
+            let code = response["pairing_code"] as? String
+            if waitingRoom {
+                guard let token = response["device_token"] as? String else { throw MacRemoteSupportError.malformed("Relay did not return a waiting-room credential") }
+                deviceToken = token
+                pairingCodeValue = nil
+                pairingCode = nil
+                status = "Waiting in the authenticated support queue. Starting the session granted remote access."
+            } else {
+                guard let code else { throw MacRemoteSupportError.malformed("Relay did not return a pairing code") }
+                pairingCodeValue = code
+                pairingCode = code
+                status = "Waiting for your supporter to claim the one-time code…"
+            }
             var backoff: UInt64 = 500_000_000
             while !Task.isCancelled && !stopRequested {
                 do {
-                    let credential: [String: Any] = deviceToken.map { ["device_token": $0] } ?? ["pairing_code": code]
+                    var credential: [String: Any] = [:]
+                    if let deviceToken { credential["device_token"] = deviceToken }
+                    else if let pairingCodeValue { credential["pairing_code"] = pairingCodeValue }
+                    else { throw MacRemoteSupportError.malformed("The device session credential is missing") }
                     let result = try await relay.post("/v1/device/poll", credential)
                     backoff = 500_000_000
                     let sessionStatus = result["status"] as? String
                     if sessionStatus == "expired" || sessionStatus == "ended" || sessionStatus == "declined" {
                         status = "Session \(sessionStatus ?? "expired")"
+                        if isConnected {
+                            recordActivity("Support session ended", details: "Session status: \(sessionStatus ?? "ended").")
+                        }
                         await finishLocally()
                         return
                     }
                     if mode == .assistance, result["control_paused"] as? Bool == true, isConnected, !isPaused {
                         isPaused = true
                         status = "Your supporter paused access"
+                        recordActivity("Access paused by supporter", details: "Remote actions are blocked until the owner resumes access.")
                         await shellRunner.cancel()
                     }
                     if let event = result["event"] as? [String: Any] {
@@ -464,7 +553,12 @@ final class MacRemoteSupportController: ObservableObject {
             guard !requestID.isEmpty, pairingDecisionID != requestID else { return }
             pairingDecisionID = requestID
             pendingPairing = event
-            status = "A supporter is asking to pair. Review their identity and permissions below."
+            if mode == .assistance {
+                status = "Connecting the authenticated supporter…"
+                approvePairing(grants)
+            } else {
+                status = "A supporter is asking to pair. Review their identity below."
+            }
             return
         }
         if type == "diagnostics_request" {
@@ -474,6 +568,7 @@ final class MacRemoteSupportController: ObservableObject {
             pendingDiagnostics = event
             includeLogsForPendingReport = false
             status = "Your supporter is requesting a diagnostics report"
+            recordActivity("System diagnostics requested", details: "A report was requested for \(event["game_name"] as? String ?? target.name). No logs are included unless the owner opts in.")
             return
         }
         guard type == "assistance_request",
@@ -481,6 +576,7 @@ final class MacRemoteSupportController: ObservableObject {
               let task = event["task"] as? [String: Any] else { return }
         guard !isPaused else {
             _ = try? await relay.post("/v1/device/assistance-decision", ["device_token": deviceToken ?? "", "request_id": requestID, "allow": false])
+            recordActivity("Remote action blocked while paused", details: Self.activityDetails(for: task, result: nil, error: "Access was paused."))
             return
         }
         guard handledAssistanceID != requestID else { return }
@@ -488,6 +584,7 @@ final class MacRemoteSupportController: ObservableObject {
         guard grants.allows(task), let deviceToken else {
             _ = try? await relay.post("/v1/device/assistance-decision", ["device_token": deviceToken ?? "", "request_id": requestID, "allow": false])
             status = "Request declined because its capability was not granted at pairing"
+            recordActivity("Action blocked by session permissions", details: Self.activityDetails(for: task, result: nil, error: "This capability was not granted at pairing."))
             return
         }
         guard !stopRequested, !isPaused else {
@@ -496,18 +593,144 @@ final class MacRemoteSupportController: ObservableObject {
         }
         do {
             _ = try await relay.postRetry("/v1/device/assistance-decision", ["device_token": deviceToken, "request_id": requestID, "allow": true])
-            guard !stopRequested, !isPaused, self.deviceToken == deviceToken else { return }
-            let result = try await MacRemoteOperations.perform(task, grants: grants, target: target, shellRunner: shellRunner)
-            guard !stopRequested, !isPaused, self.deviceToken == deviceToken else { return }
+        } catch {
+            status = "Could not start remote action: \(error.localizedDescription)"
+            recordActivity("Remote action could not start", details: Self.activityDetails(for: task, result: nil, error: error.localizedDescription))
+            return
+        }
+        guard !stopRequested, !isPaused, self.deviceToken == deviceToken else {
+            recordActivity("Remote action blocked before execution", details: Self.activityDetails(for: task, result: nil, error: "Access was paused or the session ended before this action started."))
+            return
+        }
+
+        let result: [String: Any]
+        do {
+            result = try await MacRemoteOperations.perform(task, grants: grants, target: target, shellRunner: shellRunner)
+        } catch {
+            let pausedOrEnded = stopRequested || isPaused || self.deviceToken != deviceToken
+            let title = pausedOrEnded ? "Remote action stopped" : Self.activityTitle(for: task, result: nil, failed: true)
+            recordActivity(title, details: Self.activityDetails(for: task, result: nil, error: error.localizedDescription))
+            guard !pausedOrEnded else { return }
+            let errorResult: [String: Any] = ["error": String(error.localizedDescription.prefix(300))]
+            _ = try? await relay.post("/v1/device/assistance-result", ["device_token": deviceToken, "request_id": requestID, "result": errorResult])
+            status = "Remote action failed: \(error.localizedDescription)"
+            return
+        }
+
+        lastAction = Self.actionLabel(task)
+        let actionWasInterrupted = stopRequested || isPaused || self.deviceToken != deviceToken
+        let title = actionWasInterrupted ? "Remote action stopped" : Self.activityTitle(for: task, result: result)
+        var details = Self.activityDetails(for: task, result: result, error: nil)
+        if actionWasInterrupted { details += "\nAccess was paused or the session ended before the result could be shared." }
+        recordActivity(title, details: details)
+        guard !stopRequested, !isPaused, self.deviceToken == deviceToken else { return }
+        do {
             _ = try await relay.postRetry("/v1/device/assistance-result", ["device_token": deviceToken, "request_id": requestID, "result": result])
-            lastAction = Self.actionLabel(task)
             status = "Completed \(lastAction ?? "remote action") for \(supporterName ?? "your supporter")"
         } catch {
-            guard !stopRequested, !isPaused, self.deviceToken == deviceToken else { return }
-            let result: [String: Any] = ["error": String(error.localizedDescription.prefix(300))]
-            _ = try? await relay.post("/v1/device/assistance-result", ["device_token": deviceToken, "request_id": requestID, "result": result])
-            status = "Remote action failed: \(error.localizedDescription)"
+            status = "Action completed on this Mac, but its result could not be delivered: \(error.localizedDescription)"
+            recordActivity("Action result delivery failed", details: "The action completed locally, but the relay did not accept its result.")
         }
+    }
+
+    private func performApprovedAssistance(_ task: [String: Any], requestID: String,
+                                           relay: MacRelayClient, deviceToken: String) async {
+        guard !stopRequested, !isPaused, self.deviceToken == deviceToken else {
+            recordActivity("Remote action blocked before execution", details: Self.activityDetails(for: task, result: nil, error: "Access was paused or the session ended before this action started."))
+            return
+        }
+        let result: [String: Any]
+        do {
+            result = try await MacRemoteOperations.perform(task, grants: grants, target: target, shellRunner: shellRunner)
+        } catch {
+            let pausedOrEnded = stopRequested || isPaused || self.deviceToken != deviceToken
+            let title = pausedOrEnded ? "Remote action stopped" : Self.activityTitle(for: task, result: nil, failed: true)
+            recordActivity(title, details: Self.activityDetails(for: task, result: nil, error: error.localizedDescription))
+            guard !pausedOrEnded else { return }
+            let errorResult: [String: Any] = ["error": String(error.localizedDescription.prefix(300))]
+            _ = try? await relay.post("/v1/device/assistance-result", ["device_token": deviceToken, "request_id": requestID, "result": errorResult])
+            status = "Remote action failed: \(error.localizedDescription)"
+            return
+        }
+        lastAction = Self.actionLabel(task)
+        let actionWasInterrupted = stopRequested || isPaused || self.deviceToken != deviceToken
+        var details = Self.activityDetails(for: task, result: result, error: nil)
+        if actionWasInterrupted { details += "\nAccess was paused or the session ended before the result could be shared." }
+        recordActivity(actionWasInterrupted ? "Remote action stopped" : Self.activityTitle(for: task, result: result), details: details)
+        guard !stopRequested, !isPaused, self.deviceToken == deviceToken else { return }
+        do {
+            _ = try await relay.postRetry("/v1/device/assistance-result", ["device_token": deviceToken, "request_id": requestID, "result": result])
+            status = "Completed \(lastAction ?? "remote action") for \(supporterName ?? "your supporter")"
+        } catch {
+            status = "Action completed on this Mac, but its result could not be delivered: \(error.localizedDescription)"
+            recordActivity("Action result delivery failed", details: "The action completed locally, but the relay did not accept its result.")
+        }
+    }
+
+    private func recordActivity(_ title: String, details: String) {
+        activityLog.append(MacSupportActivity(timestamp: Date(), title: title, details: details))
+        if activityLog.count > 250 { activityLog.removeFirst(activityLog.count - 250) }
+    }
+
+    private static func activityTitle(for task: [String: Any], result: [String: Any]?, failed: Bool = false) -> String {
+        let type = task["type"] as? String
+        if failed {
+            switch type {
+            case "command": return "Shell command failed"
+            case "screenshot": return "Screenshot failed"
+            case "windows": return "Window list failed"
+            case "diagnostic": return "System diagnostics failed"
+            case "input", "accessibility": return "App control failed"
+            default: return "Remote action failed"
+            }
+        }
+        switch type {
+        case "windows": return "Window list viewed"
+        case "screenshot": return "Screenshot captured"
+        case "diagnostic": return "System diagnostics completed"
+        case "command":
+            if result?["timed_out"] as? Bool == true { return "Shell command timed out" }
+            if let exitCode = result?["exit_code"] as? Int, exitCode != 0 { return "Shell command exited with an error" }
+            return "Shell command completed"
+        case "input", "accessibility": return "App control used"
+        default: return "Remote action completed"
+        }
+    }
+
+    private static func activityDetails(for task: [String: Any], result: [String: Any]?, error: String?) -> String {
+        let type = task["type"] as? String ?? "unknown action"
+        var lines: [String] = []
+        switch type {
+        case "command":
+            lines.append("Command:\n\(task["command"] as? String ?? "(command unavailable)")")
+            if let exitCode = result?["exit_code"] { lines.append("Exit code: \(exitCode)") }
+            if result?["timed_out"] as? Bool == true { lines.append("The command reached its time limit.") }
+        case "diagnostic":
+            lines.append("Operation: \(task["operation"] as? String ?? "fixed diagnostic")")
+        case "screenshot":
+            lines.append("Selected window ID: \(task["window_id"] as? String ?? "primary display")")
+        case "windows":
+            let windows = result?["windows"] as? [[String: Any]]
+            lines.append("Visible windows returned: \(windows?.count ?? 0). Window titles are not stored in this activity log.")
+        case "input":
+            let action = task["action"] as? String ?? "input"
+            if action == "text" {
+                lines.append("Text input was sent. Entered text is not stored in this activity log.")
+            } else {
+                lines.append("Input action: \(action)")
+                if let key = task["key"] as? String { lines.append("Key: \(key)") }
+                if let x = task["x"] as? Int, let y = task["y"] as? Int { lines.append("Normalized position: \(x), \(y)") }
+            }
+        case "accessibility":
+            lines.append("App control action: \(task["action"] as? String ?? "unknown")")
+            if let bundleID = task["bundle_id"] as? String { lines.append("App bundle ID: \(bundleID)") }
+            if task["action"] as? String == "set_value" { lines.append("Field value is not stored in this activity log.") }
+            if let status = result?["status"] as? String { lines.append("Result: \(status)") }
+        default:
+            lines.append("Action type: \(type)")
+        }
+        if let error, !error.isEmpty { lines.append("Result: \(error)") }
+        return lines.joined(separator: "\n")
     }
 
     private func finishLocally() async {
@@ -517,6 +740,7 @@ final class MacRemoteSupportController: ObservableObject {
         supporterName = nil
         pendingPairing = nil
         pendingDiagnostics = nil
+        pendingCommand = nil
         handledAssistanceID = nil
         grants = .none
         isConnected = false
